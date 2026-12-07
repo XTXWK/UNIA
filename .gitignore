@@ -1,0 +1,58 @@
+# If you prefer the allow list template instead of the deny list, see community template:
+# https://github.com/github/gitignore/blob/main/community/Golang/Go.AllowList.gitignore
+#
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binary, built with `go test -c`
+*.test
+
+# Code coverage profiles and other test artifacts
+*.out
+coverage.html
+coverage.txt
+coverage.xml
+*.coverprofile
+profile.cov
+
+# Dependency directories (remove the comment below to include it)
+# vendor/
+
+# Go workspace file
+go.work
+go.work.sum
+
+# env file
+.env
+
+# Editor/IDE
+# .idea/
+# .vscode/
+# Acrescente ao .gitignore que o GitHub criou (modelo Go). Depois apague este arquivo.
+# Segredos e ambiente
+.env
+.env.*
+!.env.example
+
+# Python (worker)
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Node (web)
+node_modules/
+.next/
+out/
+
+# Editor, sistema e worktrees do Claude Code
+.idea/
+.vscode/
+.DS_Store
+.claude/worktrees/
+.claude/settings.local.json

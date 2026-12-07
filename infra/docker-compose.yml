@@ -1,0 +1,190 @@
+# Ambiente de desenvolvimento. Antes: cp infra/.env.example infra/.env
+# Subir: docker compose -f infra/docker-compose.yml up
+name: rubrica
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?defina em infra/.env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?defina em infra/.env}
+      POSTGRES_DB: ${POSTGRES_DB:?defina em infra/.env}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  minio:
+    # minio/minio saiu do Docker Hub; a Chainguard publica a imagem.
+    image: cgr.dev/chainguard/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?defina em infra/.env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?defina em infra/.env}
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  api:
+    build:
+      context: ../api
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
+      API_HTTP_ADDR: ":8080"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      API_SHUTDOWN_TIMEOUT: ${API_SHUTDOWN_TIMEOUT:-10s}
+      WEB_BASE_URL: ${WEB_BASE_URL:-http://localhost:3000}
+      SMTP_ADDR: mailpit:1025
+      # Mailpit não oferece STARTTLS; fora do dev isto fica false (padrão).
+      SMTP_ALLOW_PLAINTEXT: "true"
+      SMTP_FROM: ${SMTP_FROM:-nao-responda@rubrica.local}
+      INVITE_TTL: ${INVITE_TTL:-168h}
+      SESSION_TTL: ${SESSION_TTL:-168h}
+      SESSION_IDLE_TTL: ${SESSION_IDLE_TTL:-12h}
+      # Materiais (A5). No dev a API usa a conta raiz do MinIO; fora do dev, uma chave
+      # só com acesso ao bucket. Os links assinados apontam para o MinIO publicado no host.
+      S3_ENDPOINT: minio:9000
+      S3_PUBLIC_ENDPOINT: http://localhost:${MINIO_API_PORT:-9000}
+      S3_ACCESS_KEY: ${MINIO_ROOT_USER}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      S3_BUCKET: ${S3_BUCKET:-rubrica-materiais}
+      MATERIAL_MAX_BYTES: ${MATERIAL_MAX_BYTES:-20971520}
+      DOWNLOAD_LINK_TTL: ${DOWNLOAD_LINK_TTL:-5m}
+      # Provas (A6): tetos por prova.
+      PROVA_MAX_QUESTOES: ${PROVA_MAX_QUESTOES:-50}
+      PROVA_MAX_ALTERNATIVAS: ${PROVA_MAX_ALTERNATIVAS:-5}
+      PROVA_MAX_PONTOS: ${PROVA_MAX_PONTOS:-100}
+      # Marca o ambiente. O seed (`api dev seed`) só roda com "desenvolvimento"; sem padrão
+      # aqui de propósito: sem a linha no .env, o seed se recusa.
+      APP_ENV: ${APP_ENV:-}
+      PROVA_RASCUNHOS_POR_HORA: ${PROVA_RASCUNHOS_POR_HORA:-10}
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "/api", "healthcheck"]
+      interval: 2s
+      timeout: 4s
+      retries: 30
+
+  # Coletor de e-mail de desenvolvimento: nada sai para a internet.
+  # Caixa de entrada em http://localhost:8025 (convites e confirmações).
+  mailpit:
+    image: axllent/mailpit:v1.27
+    ports:
+      - "127.0.0.1:${MAILPIT_UI_PORT:-8025}:8025"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Usuário só leitura do worker no MinIO (B4): GetObject em <bucket>/materiais/*, e mais nada.
+  # Roda uma vez e sai; refazer é idempotente.
+  minio-init:
+    image: cgr.dev/chainguard/minio:latest
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        K="$$WORKER_S3_ACCESS_KEY"
+        case "$$S3_BUCKET" in
+          ""|*[!a-z0-9.-]*) echo "minio-init: S3_BUCKET inválido" >&2; exit 1 ;;
+        esac
+        mc() { command mc --config-dir /tmp/mc "$$@"; }
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" >/dev/null
+        printf '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::%s/materiais/*"]}]}' "$$S3_BUCKET" > /tmp/worker-leitura.json
+        mc admin policy create local worker-leitura /tmp/worker-leitura.json >/dev/null
+        mc admin user add local "$$K" "$$WORKER_S3_SECRET_KEY" >/dev/null
+        # A única política do usuário do worker é worker-leitura: tira qualquer outra.
+        q='"'
+        info=$$(mc admin user info local "$$K" --json)
+        pols=""
+        case "$$info" in
+          *"$${q}policyName$${q}:$${q}"*)
+            pols=$${info#*"$${q}policyName$${q}:$${q}"}
+            pols=$${pols%%"$${q}"*}
+            ;;
+        esac
+        for pol in $$(echo "$$pols" | tr ',' ' '); do
+          if [ "$$pol" != worker-leitura ]; then
+            mc admin policy detach local "$$pol" --user "$$K" >/dev/null
+          fi
+        done
+        case ",$$pols," in
+          *,worker-leitura,*) ;;
+          *) mc admin policy attach local worker-leitura --user "$$K" >/dev/null ;;
+        esac
+        info=$$(mc admin user info local "$$K" --json)
+        case "$$info" in
+          *"$${q}policyName$${q}:$${q}worker-leitura$${q}"*)
+            echo "minio-init: usuário do worker pronto (só leitura em materiais/*)" ;;
+          *) echo "minio-init: a política do worker não ficou só worker-leitura" >&2; exit 1 ;;
+        esac
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      S3_BUCKET: ${S3_BUCKET:-rubrica-materiais}
+      WORKER_S3_ACCESS_KEY: ${WORKER_S3_ACCESS_KEY:?defina em infra/.env}
+      WORKER_S3_SECRET_KEY: ${WORKER_S3_SECRET_KEY:?defina em infra/.env}
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+
+  # Worker (B2): consome a tabela de jobs (docs/spec/jobs.md). Espera a API ficar saudável
+  # porque é ela quem aplica as migrations (a tabela jobs). Sem tipos em WORKER_TIPOS, sobe
+  # e não processa nada; os jobs ficam pendentes.
+  worker:
+    build:
+      context: ../worker
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      WORKER_TIPOS: ${WORKER_TIPOS:-}
+      WORKER_POSSE_SEGUNDOS: ${WORKER_POSSE_SEGUNDOS:-600}
+      # IA (B3): exigidas só se WORKER_TIPOS tiver tipo de IA. A chave fica no infra/.env
+      # de cada dev, nunca no repositório.
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-}
+      # Materiais (B4): credencial própria do worker, só leitura (criada pelo minio-init).
+      S3_ENDPOINT: minio:9000
+      S3_BUCKET: ${S3_BUCKET:-rubrica-materiais}
+      S3_ACCESS_KEY: ${WORKER_S3_ACCESS_KEY:?defina em infra/.env}
+      S3_SECRET_KEY: ${WORKER_S3_SECRET_KEY:?defina em infra/.env}
+      # Tetos do rascunho: os mesmos da API.
+      PROVA_MAX_QUESTOES: ${PROVA_MAX_QUESTOES:-50}
+      PROVA_MAX_ALTERNATIVAS: ${PROVA_MAX_ALTERNATIVAS:-5}
+      PROVA_MAX_PONTOS: ${PROVA_MAX_PONTOS:-100}
+      MATERIAL_MAX_BYTES: ${MATERIAL_MAX_BYTES:-20971520}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    restart: on-failure
+
+volumes:
+  pgdata:
+  miniodata:

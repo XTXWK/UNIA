@@ -1,0 +1,25 @@
+[project]
+name = "rubrica-worker"
+version = "0.1.0"
+description = "Worker da plataforma Rubrica: consome a tabela de jobs (docs/spec/jobs.md)."
+# Mesma versão do worker/Dockerfile (python:3.12-slim). Veja worker/README.md.
+requires-python = ">=3.12,<3.13"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF", "N"]
+# Nomes em português ("Erro..." em vez do sufixo "Error").
+ignore = ["N818"]
+
+[tool.ruff.lint.per-file-ignores]
+# assert é o jeito do pytest; subprocess nos testes de queda roda o próprio worker.
+"tests/**" = ["S101", "S603", "S311"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-ra"

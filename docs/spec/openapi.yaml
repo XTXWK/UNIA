@@ -1,0 +1,1927 @@
+openapi: 3.1.0
+info:
+  title: Rubrica Platform API
+  version: 0.6.0
+  description: |
+    Contrato da API consumida pelo front-end (web/). Dono: Dev A.
+    Erros devolvem mensagem genérica ({"erro": "<codigo>"}); o detalhe fica só no log do servidor.
+
+    Sessão: cookie `__Host-sessao` (HttpOnly, Secure, SameSite=Lax, Path=/), emitido por
+    POST /auth/entrar. O front chama a API com `credentials: 'include'`. POSTs e PUTs com corpo
+    exigem `Content-Type: application/json` (proteção contra CSRF por formulário) e um único
+    objeto JSON, sem campos desconhecidos.
+
+    Links enviados por e-mail apontam para o front e levam o token no fragmento (#),
+    que nunca chega a servidor nenhum:
+      - convite:      {WEB_BASE_URL}/cadastro#convite=<token>      → POST /auth/cadastro
+      - confirmação:  {WEB_BASE_URL}/confirmar-email#token=<token> → POST /auth/confirmar-email
+        (link vencido: POST /auth/reenviar-confirmacao manda um novo)
+    Convites são criados no servidor (`api convite criar --email ...`); a rota HTTP do
+    Administrador ainda não existe (ver perguntas-abertas.md).
+
+    Autorização (A3a): toda rota passa pela política central da API. Papéis: `professor`
+    (quem chega por convite) e `administrador` (definido no servidor com
+    `api usuario papel --usuario ... --papel administrador`). O professor só alcança dados
+    das turmas e disciplinas a que está vinculado; o administrador gerencia os cadastros e
+    nunca alcança conteúdo de prova. Papel e vínculos são lidos a cada requisição.
+    Rotas protegidas respondem 401 `nao_autenticado` sem sessão válida, 403 `acesso_negado`
+    quando a política nega (a mesma resposta exista ou não o recurso) e 400
+    `requisicao_invalida` para id malformado no caminho.
+
+    Cadastros (A3b): o Administrador cria, altera e remove turmas, disciplinas, alunos e
+    vínculos. O professor lê só a turma (e os alunos) e a disciplina a que está vinculado.
+    Respostas de turma e disciplina nunca trazem prova, nota ou leitura de folha.
+
+    Minhas turmas (A3c): GET /eu/turmas devolve ao professor as turmas dos próprios vínculos,
+    com as disciplinas que leciona em cada uma e os alunos da turma. Professor sem vínculo
+    recebe lista vazia; o Administrador recebe 403.
+
+    Tela inicial (A4): `GET /inicio/professor` e `GET /inicio/administrador`, um por papel.
+    O front escolhe a rota pelo `papel` de GET /auth/sessao; a outra responde 403.
+
+    Materiais (A5): o professor com vínculo exato na turma + disciplina envia materiais
+    (multipart/form-data), lista, pede o link de download e marca a entrega por aluno. O
+    Administrador recebe 403 em todas. O download é um link assinado do armazenamento S3,
+    emitido só depois da checagem de permissão e válido por poucos minutos (`expira_em`):
+    o front abre a `url` direto (sem cookie) assim que a recebe e pede outro link se precisar.
+    Id de material inexistente responde o mesmo 403 de material de outro professor.
+
+    Provas (A6): provas, atividades avaliativas e estudos dirigidos seguem o mesmo fluxo
+    (campo `tipo`). O professor com vínculo exato na turma + disciplina pede o rascunho à IA
+    (POST), acompanha `geracao`, revisa e edita (PUT), confirma (a prova fica imutável) e
+    copia para editar de novo (nova prova, novo token de QR). O Administrador recebe 403 em
+    todas. Tipos e quantidades de questão vêm em cada pedido; a API só impõe tetos
+    configuráveis. O texto das questões pode ter vindo da IA: mostre como texto, nunca HTML.
+servers:
+  - url: http://localhost:8080
+    description: Docker Compose de desenvolvimento
+paths:
+  /healthz:
+    get:
+      operationId: getHealth
+      summary: Saúde da API
+      description: Responde 200 só se o banco de dados responde. Não exige autenticação.
+      tags: [infra]
+      responses:
+        '200':
+          description: API e banco disponíveis
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: ok
+        '503':
+          description: Banco indisponível
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: unavailable
+  /auth/cadastro:
+    post:
+      operationId: cadastrar
+      summary: Cadastro com convite
+      description: |
+        Cria o usuário a partir de um convite válido (expira e vale uma vez) e envia o
+        e-mail de confirmação. O e-mail do usuário é o do convite. Dados inválidos ou
+        nome de usuário já usado não consomem o convite.
+      tags: [auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [convite, usuario, senha]
+              properties:
+                convite:
+                  type: string
+                  description: Token do link de convite.
+                usuario:
+                  type: string
+                  pattern: '^[a-z0-9._-]{3,32}$'
+                  description: Guardado em minúsculas.
+                senha:
+                  type: string
+                  minLength: 12
+                  maxLength: 128
+      responses:
+        '201':
+          description: Usuário criado; e-mail de confirmação enviado.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [confirmacao_enviada]
+        '400':
+          description: convite_invalido, usuario_invalido, senha_fraca ou requisicao_invalida.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Erro'
+        '409':
+          description: usuario_indisponivel.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Erro'
+        '415':
+          $ref: '#/components/responses/NaoJSON'
+  /auth/confirmar-email:
+    post:
+      operationId: confirmarEmail
+      summary: Confirma o e-mail
+      description: Token de uso único, vale 24 h. Sem confirmação não há login.
+      tags: [auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token]
+              properties:
+                token:
+                  type: string
+      responses:
+        '204':
+          description: E-mail confirmado.
+        '400':
+          description: token_invalido ou requisicao_invalida.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Erro'
+        '415':
+          $ref: '#/components/responses/NaoJSON'
+  /auth/reenviar-confirmacao:
+    post:
+      operationId: reenviarConfirmacao
+      summary: Pede um novo link de confirmação do e-mail
+      description: |
+        Para quem se cadastrou e não confirmou o e-mail a tempo (o link vale 24 h). A resposta
+        é sempre 200 `pedido_recebido`, exista a conta ou não, esteja confirmada ou não, e com
+        e-mail malformado: o front deve dizer algo como "se houver uma conta não confirmada com
+        esse e-mail, enviamos um novo link". Só a conta não confirmada recebe e-mail, com um
+        link novo de uso único que invalida os anteriores e vale 24 h
+        (`{WEB_BASE_URL}/confirmar-email#token=<token>`, confirmado em POST /auth/confirmar-email).
+        Limites: por conta, até 3 e-mails de confirmação por hora e 6 em 24 h (contando o do
+        cadastro); acima disso a resposta continua 200, nada é enviado e o último link enviado
+        continua valendo.
+        Por IP, 20 pedidos por hora, qualquer que seja o e-mail; acima disso, 429.
+        A busca da conta, os limites por conta, o link novo e o e-mail correm em segundo plano,
+        depois da resposta: o tempo de resposta não depende da conta.
+      tags: [auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  description: O e-mail do convite (maiúsculas e espaços nas pontas são ignorados).
+      responses:
+        '200':
+          description: Pedido recebido (a mesma resposta para qualquer e-mail).
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [pedido_recebido]
+        '400':
+          description: requisicao_invalida (corpo que não é o JSON esperado).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Erro'
+        '415':
+          $ref: '#/components/responses/NaoJSON'
+        '429':
+          description: muitas_tentativas (limite por IP, igual para qualquer e-mail).
+          headers:
+            Retry-After:
+              description: Segundos até tentar de novo (a janela do limite, 3600).
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Erro'
+  /auth/entrar:
+    post:
+      operationId: entrar
+      summary: Login
+      description: |
+        Usuário inexistente e senha errada recebem a mesma resposta 401. Há limite de
+        tentativas por nome de usuário (5 em 15 min) e por IP (30 em 15 min).
+      tags: [auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [usuario, senha]
+              properties:
+                usuario:
+                  type: string
+                senha:
+                  type: string
+      responses:
+        '200':
+          description: Sessão criada.
+          headers:
+            Set-Cookie:
+              description: '__Host-sessao=<token>; Path=/; Max-Age=...; HttpOnly; Secure; SameSite=Lax'
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessaoUsuario'
+        '400':
+          description: requisicao_invalida.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Erro'
+        '401':
+          description: credenciais_invalidas (não diz se o usuário existe).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Erro'
+        '403':
+          description: email_nao_confirmado (só com a senha correta).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Erro'
+        '415':
+          $ref: '#/components/responses/NaoJSON'
+        '429':
+          description: muitas_tentativas.
+          headers:
+            Retry-After:
+              description: Segundos até tentar de novo.
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Erro'
+  /auth/sair:
+    post:
+      operationId: sair
+      summary: Logout
+      description: Revoga a sessão do cookie (se houver) e apaga o cookie. Sempre 204.
+      tags: [auth]
+      security:
+        - {}
+        - cookieAuth: []
+      responses:
+        '204':
+          description: Sessão revogada e cookie apagado.
+  /auth/sessao:
+    get:
+      operationId: getSessao
+      summary: Usuário da sessão atual
+      description: Valida a sessão no banco a cada requisição; sessão revogada ou expirada dá 401.
+      tags: [auth]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Sessão válida.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessaoUsuario'
+        '401':
+          description: nao_autenticado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Erro'
+  /eu/turmas:
+    get:
+      operationId: listarMinhasTurmas
+      summary: Turmas do professor da sessão
+      description: |
+        As turmas dos vínculos do professor da sessão, por nome; em cada uma, as disciplinas
+        que ele leciona ali (por nome) e os alunos da turma (por identificador). Sem vínculo,
+        `turmas` é uma lista vazia. Só o papel professor; o Administrador recebe 403
+        `acesso_negado`. Nunca traz prova, nota ou leitura de folha.
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Turmas do professor (pode ser lista vazia).
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [turmas]
+                properties:
+                  turmas:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MinhaTurma'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+  /turmas:
+    get:
+      operationId: listarTurmas
+      summary: Lista as turmas (Administrador)
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Todas as turmas, por nome.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [turmas]
+                properties:
+                  turmas:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Turma'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+    post:
+      operationId: criarTurma
+      summary: Cria turma (Administrador)
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NomeEntrada'
+      responses:
+        '201':
+          description: Turma criada.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Turma'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '415':
+          $ref: '#/components/responses/NaoJSON'
+  /turmas/{turma}:
+    parameters:
+      - $ref: '#/components/parameters/TurmaID'
+    get:
+      operationId: getTurma
+      summary: Dados da turma
+      description: Administrador, ou professor vinculado à turma em qualquer disciplina. Nunca traz prova, nota ou leitura.
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Turma.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Turma'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+    put:
+      operationId: renomearTurma
+      summary: Renomeia turma (Administrador)
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NomeEntrada'
+      responses:
+        '200':
+          description: Turma alterada.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Turma'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '415':
+          $ref: '#/components/responses/NaoJSON'
+    delete:
+      operationId: removerTurma
+      summary: Remove turma (Administrador)
+      description: Recusada com 409 `em_uso` se a turma tem vínculos ou alunos (o banco também recusa).
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      responses:
+        '204':
+          description: Turma removida.
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+  /turmas/{turma}/alunos:
+    parameters:
+      - $ref: '#/components/parameters/TurmaID'
+    get:
+      operationId: listarAlunos
+      summary: Alunos da turma
+      description: Administrador, ou professor vinculado à turma em qualquer disciplina.
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Alunos da turma, por identificador.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [alunos]
+                properties:
+                  alunos:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Aluno'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+    post:
+      operationId: criarAluno
+      summary: Cadastra aluno na turma (Administrador)
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AlunoEntrada'
+      responses:
+        '201':
+          description: Aluno criado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Aluno'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '415':
+          $ref: '#/components/responses/NaoJSON'
+  /turmas/{turma}/alunos/{aluno}:
+    parameters:
+      - $ref: '#/components/parameters/TurmaID'
+      - $ref: '#/components/parameters/AlunoID'
+    put:
+      operationId: alterarAluno
+      summary: Altera aluno (Administrador)
+      description: O aluno só é encontrado pela turma a que pertence; outra turma dá 404.
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AlunoEntrada'
+      responses:
+        '200':
+          description: Aluno alterado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Aluno'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '415':
+          $ref: '#/components/responses/NaoJSON'
+    delete:
+      operationId: removerAluno
+      summary: Remove aluno (Administrador)
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      responses:
+        '204':
+          description: Aluno removido.
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+  /disciplinas:
+    get:
+      operationId: listarDisciplinas
+      summary: Lista as disciplinas (Administrador)
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Todas as disciplinas, por nome.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [disciplinas]
+                properties:
+                  disciplinas:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Disciplina'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+    post:
+      operationId: criarDisciplina
+      summary: Cria disciplina (Administrador)
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NomeEntrada'
+      responses:
+        '201':
+          description: Disciplina criada.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Disciplina'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '415':
+          $ref: '#/components/responses/NaoJSON'
+  /disciplinas/{disciplina}:
+    parameters:
+      - $ref: '#/components/parameters/DisciplinaID'
+    get:
+      operationId: getDisciplina
+      summary: Dados da disciplina
+      description: Administrador, ou professor vinculado à disciplina em qualquer turma. Nunca traz prova, nota ou leitura.
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Disciplina.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Disciplina'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+    put:
+      operationId: renomearDisciplina
+      summary: Renomeia disciplina (Administrador)
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NomeEntrada'
+      responses:
+        '200':
+          description: Disciplina alterada.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Disciplina'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '415':
+          $ref: '#/components/responses/NaoJSON'
+    delete:
+      operationId: removerDisciplina
+      summary: Remove disciplina (Administrador)
+      description: Recusada com 409 `em_uso` se a disciplina tem vínculos.
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      responses:
+        '204':
+          description: Disciplina removida.
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+  /professores:
+    get:
+      operationId: listarProfessores
+      summary: Lista os professores (Administrador)
+      description: Usuários com papel professor e e-mail confirmado, para escolher num vínculo.
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Professores, por nome de usuário.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [professores]
+                properties:
+                  professores:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Professor'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+  /vinculos:
+    get:
+      operationId: listarVinculos
+      summary: Lista os vínculos (Administrador)
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Vínculos professor + turma + disciplina.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vinculos]
+                properties:
+                  vinculos:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Vinculo'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+    post:
+      operationId: criarVinculo
+      summary: Cria vínculo (Administrador)
+      description: |
+        Cada turma + disciplina tem um professor só: um segundo dá 409 `vinculo_existente`.
+        Professor, turma ou disciplina inexistente, usuário que não é professor ou professor
+        com e-mail ainda não confirmado dá 400 `referencia_invalida`.
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [professor_id, turma_id, disciplina_id]
+              properties:
+                professor_id:
+                  type: integer
+                  format: int64
+                turma_id:
+                  type: integer
+                  format: int64
+                disciplina_id:
+                  type: integer
+                  format: int64
+      responses:
+        '201':
+          description: Vínculo criado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Vinculo'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '415':
+          $ref: '#/components/responses/NaoJSON'
+  /vinculos/{vinculo}:
+    parameters:
+      - $ref: '#/components/parameters/VinculoID'
+    delete:
+      operationId: removerVinculo
+      summary: Remove vínculo (Administrador)
+      description: O professor perde o acesso já na próxima requisição.
+      tags: [cadastros]
+      security:
+        - cookieAuth: []
+      responses:
+        '204':
+          description: Vínculo removido.
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+  /inicio/professor:
+    get:
+      operationId: getInicioProfessor
+      summary: Resumo da tela inicial do professor
+      description: |
+        Só para o papel professor (o Administrador recebe 403). Traz apenas os vínculos de
+        quem chama, com o total de alunos de cada turma. Formato inicial; o front pode pedir
+        ajuste (RF07).
+      tags: [inicio]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Resumo do professor.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InicioProfessor'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+  /inicio/administrador:
+    get:
+      operationId: getInicioAdministrador
+      summary: Resumo da tela inicial do Administrador
+      description: |
+        Só para o papel administrador (o professor recebe 403). Só contagens do cadastro;
+        nunca conteúdo de prova. Formato inicial; o front pode pedir ajuste (RF07).
+      tags: [inicio]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Resumo do Administrador.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InicioAdministrador'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+  /turmas/{turma}/disciplinas/{disciplina}/materiais:
+    parameters:
+      - $ref: '#/components/parameters/TurmaID'
+      - $ref: '#/components/parameters/DisciplinaID'
+    get:
+      operationId: listarMateriais
+      summary: Materiais da turma + disciplina
+      description: |
+        Só o professor com vínculo nesta turma + disciplina. Mais recentes primeiro, com o
+        acompanhamento de entrega (`entregues` de `total_alunos`). Sem material, lista vazia.
+      tags: [materiais]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Materiais (pode ser lista vazia).
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [materiais]
+                properties:
+                  materiais:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Material'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+    post:
+      operationId: enviarMaterial
+      summary: Envia material para a turma + disciplina
+      description: |
+        Só o professor com vínculo nesta turma + disciplina. Corpo `multipart/form-data` com
+        um campo `titulo` e um arquivo `arquivo`. Tipos aceitos: PDF, PNG, JPEG, DOCX, PPTX e
+        XLSX, conferidos pela extensão e pelo conteúdo (o Content-Type enviado é ignorado).
+        DOCX, PPTX e XLSX precisam ter a estrutura OOXML, sem macro nem executável dentro.
+        Tamanho máximo configurável (`MATERIAL_MAX_BYTES`, padrão 20 MiB).
+        Proteção contra CSRF: `Origin` diferente de `WEB_BASE_URL` (ou `Sec-Fetch-Site:
+        cross-site`) responde 403 `acesso_negado`. O navegador manda `Origin` sozinho; o front
+        não precisa fazer nada.
+      tags: [materiais]
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [titulo, arquivo]
+              properties:
+                titulo:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                arquivo:
+                  type: string
+                  format: binary
+                  description: Nome do arquivo com até 255 caracteres; só o nome (sem caminho) é guardado.
+      responses:
+        '201':
+          description: Material guardado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Material'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '413':
+          description: arquivo_grande_demais.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Erro'
+        '415':
+          description: tipo_nao_permitido.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Erro'
+  /materiais/{material}/download:
+    parameters:
+      - $ref: '#/components/parameters/MaterialID'
+    get:
+      operationId: linkDownloadMaterial
+      summary: Link assinado para baixar o material
+      description: |
+        Só o professor com vínculo na turma + disciplina do material. Devolve um link
+        assinado do armazenamento, válido até `expira_em` (padrão 5 min), que baixa o arquivo
+        como anexo com o nome original. Material inexistente: 403, igual ao de outro professor.
+      tags: [materiais]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Link de download.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LinkDownload'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+  /materiais/{material}/entregas:
+    parameters:
+      - $ref: '#/components/parameters/MaterialID'
+    get:
+      operationId: listarEntregas
+      summary: Acompanhamento de entrega do material
+      description: |
+        Todos os alunos da turma do material, por identificador, com `entregue_em` (null se
+        ainda não entregue). Só o professor com vínculo na turma + disciplina do material.
+      tags: [materiais]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Alunos e entrega.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [alunos]
+                properties:
+                  alunos:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/EntregaAluno'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+  /materiais/{material}/entregas/{aluno}:
+    parameters:
+      - $ref: '#/components/parameters/MaterialID'
+      - $ref: '#/components/parameters/AlunoID'
+    put:
+      operationId: marcarEntrega
+      summary: Marca o material como entregue ao aluno
+      description: Sem corpo. Marcar de novo não muda nada (mantém a data da primeira marcação).
+      tags: [materiais]
+      security:
+        - cookieAuth: []
+      responses:
+        '204':
+          description: Entregue.
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '404':
+          $ref: '#/components/responses/AlunoNaoEncontrado'
+    delete:
+      operationId: desmarcarEntrega
+      summary: Desfaz a marcação de entrega
+      tags: [materiais]
+      security:
+        - cookieAuth: []
+      responses:
+        '204':
+          description: Não entregue.
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '404':
+          $ref: '#/components/responses/AlunoNaoEncontrado'
+  /turmas/{turma}/disciplinas/{disciplina}/provas:
+    parameters:
+      - $ref: '#/components/parameters/TurmaID'
+      - $ref: '#/components/parameters/DisciplinaID'
+    get:
+      operationId: listarProvas
+      summary: Provas, atividades e estudos dirigidos da turma + disciplina
+      description: |
+        Só o professor com vínculo nesta turma + disciplina. Resumo sem as questões, mais
+        recentes primeiro. Sem prova, lista vazia.
+      tags: [provas]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Provas (pode ser lista vazia).
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [provas]
+                properties:
+                  provas:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProvaResumo'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+    post:
+      operationId: pedirRascunhoDeProva
+      summary: Pede à IA o rascunho de uma prova
+      description: |
+        Só o professor com vínculo nesta turma + disciplina. Grava a prova (`rascunho`,
+        `geracao: pendente`) e o job `draft_exam` na mesma transação; o worker gera as
+        questões a partir dos materiais. Cada material precisa ser desta turma + disciplina:
+        material de outra turma ou inexistente responde 400 `dados_invalidos`, igual.
+        O front consulta `GET /provas/{prova}` até `geracao` sair de `pendente`.
+        Cada professor pede no máximo `PROVA_RASCUNHOS_POR_HORA` rascunhos (padrão 10) em
+        qualquer janela de 1 hora, somando todas as turmas e disciplinas; acima disso, 429
+        `limite_rascunhos` com `Retry-After`. Pedido recusado (400, 403, 429) não conta; o
+        rascunho que falhou na IA conta; a cópia (`POST /provas/{prova}/copiar`) não chama a
+        IA e não entra no limite. Vários pedidos simultâneos do mesmo professor também podem
+        receber 429 com `Retry-After` curto.
+      tags: [provas]
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NovaProva'
+      responses:
+        '201':
+          description: Rascunho pedido.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Prova'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '415':
+          $ref: '#/components/responses/NaoJSON'
+        '429':
+          description: limite_rascunhos (limite de pedidos de rascunho por hora do professor).
+          headers:
+            Retry-After:
+              description: Segundos até abrir uma vaga na janela de 1 hora.
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Erro'
+  /provas/{prova}:
+    parameters:
+      - $ref: '#/components/parameters/ProvaID'
+    get:
+      operationId: obterProva
+      summary: Prova completa, com questões e gabarito
+      description: |
+        Só o professor com vínculo na turma + disciplina da prova. Quando o worker termina,
+        a primeira leitura traz o rascunho: `geracao` vira `concluida` com as questões
+        sugeridas, ou `falhou` sem questões (o professor pode escrevê-las à mão). Nada é
+        confirmado sozinho. Prova inexistente: 403, igual ao de outro professor.
+      tags: [provas]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Prova.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Prova'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+    put:
+      operationId: editarProva
+      summary: Edita o rascunho (substitui título e questões)
+      description: |
+        Substitui o título e a lista inteira de questões (a ordem do array é a ordem da
+        prova). Só em rascunho com a geração terminada: prova confirmada responde 409
+        `prova_confirmada`; rascunho ainda em geração, 409 `rascunho_em_geracao`.
+      tags: [provas]
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EdicaoProva'
+      responses:
+        '200':
+          description: Rascunho editado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Prova'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '409':
+          $ref: '#/components/responses/ProvaNaoEditavel'
+        '415':
+          $ref: '#/components/responses/NaoJSON'
+  /provas/{prova}/confirmar:
+    parameters:
+      - $ref: '#/components/parameters/ProvaID'
+    post:
+      operationId: confirmarProva
+      summary: Confirma a prova (fica imutável)
+      description: |
+        A revisão explícita do professor. Depois de confirmada, a prova não muda mais: para
+        editar, copie (`POST /provas/{prova}/copiar`). O corpo leva `atualizado_em`, a versão
+        que o professor revisou: devolva o texto recebido em `Prova.atualizado_em` como
+        string opaca, sem converter para `Date` e serializar de novo (ele tem microssegundos,
+        e `Date` do JavaScript os perde; aí toda confirmação daria 409). Se a prova mudou depois da
+        leitura (edição em outra aba, ou o resultado da IA importado), 409
+        `versao_desatualizada`: leia de novo (GET), mostre ao professor e peça outra
+        confirmação. Sem `atualizado_em`, 400 `dados_invalidos`; corpo malformado, 400
+        `requisicao_invalida`. Os PDFs entram na A7.
+      tags: [provas]
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [atualizado_em]
+              properties:
+                atualizado_em:
+                  type: string
+                  format: date-time
+                  description: O `atualizado_em` da prova como o cliente o leu.
+      responses:
+        '200':
+          description: Prova confirmada.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Prova'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '409':
+          description: |
+            prova_confirmada (já confirmada; copie para editar), rascunho_em_geracao ou
+            versao_desatualizada (a prova mudou depois da leitura; leia de novo).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Erro'
+        '415':
+          $ref: '#/components/responses/NaoJSON'
+        '422':
+          description: prova_sem_questoes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Erro'
+  /provas/{prova}/copiar:
+    parameters:
+      - $ref: '#/components/parameters/ProvaID'
+    post:
+      operationId: copiarProva
+      summary: Copia a prova para editar (novo QR)
+      description: |
+        Cria um rascunho novo na mesma turma + disciplina, com o mesmo tipo, título e questões,
+        `copiada_de` apontando a original, `geracao: sem_ia` e um novo token de QR. A original
+        não muda. Rascunho ainda em geração: 409 `rascunho_em_geracao`. Sem corpo, com
+        `Content-Type: application/json`.
+      tags: [provas]
+      security:
+        - cookieAuth: []
+      responses:
+        '201':
+          description: Cópia criada.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Prova'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/AcessoNegado'
+        '409':
+          $ref: '#/components/responses/ProvaNaoEditavel'
+        '415':
+          $ref: '#/components/responses/NaoJSON'
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: __Host-sessao
+  parameters:
+    TurmaID:
+      name: turma
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+    DisciplinaID:
+      name: disciplina
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+    AlunoID:
+      name: aluno
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+    MaterialID:
+      name: material
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+    VinculoID:
+      name: vinculo
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+    ProvaID:
+      name: prova
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+  responses:
+    NaoAutenticado:
+      description: nao_autenticado (sem sessão válida).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Erro'
+    DadosInvalidos:
+      description: dados_invalidos, referencia_invalida ou requisicao_invalida (corpo ou id malformado).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Erro'
+    NaoEncontrado:
+      description: nao_encontrado. Só chega aqui quem a política já autorizou.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Erro'
+    Conflito:
+      description: vinculo_existente, aluno_existente ou em_uso.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Erro'
+    NaoJSON:
+      description: Content-Type diferente de application/json (requisicao_invalida).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Erro'
+    AlunoNaoEncontrado:
+      description: aluno_nao_encontrado (o aluno não é da turma do material).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Erro'
+    ProvaNaoEditavel:
+      description: prova_confirmada (prova confirmada é imutável; copie para editar) ou rascunho_em_geracao.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Erro'
+    AcessoNegado:
+      description: acesso_negado. A política de autorização negou (papel ou vínculo).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Erro'
+  headers:
+    X-Request-Id:
+      description: Identificador da requisição, o mesmo que aparece no log do servidor.
+      schema:
+        type: string
+  schemas:
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok, unavailable]
+    Erro:
+      type: object
+      required: [erro]
+      properties:
+        erro:
+          type: string
+          description: Código estável para o front traduzir; nunca traz detalhe interno.
+          enum:
+            - requisicao_invalida
+            - convite_invalido
+            - usuario_invalido
+            - senha_fraca
+            - usuario_indisponivel
+            - token_invalido
+            - credenciais_invalidas
+            - email_nao_confirmado
+            - muitas_tentativas
+            - nao_autenticado
+            - acesso_negado
+            - dados_invalidos
+            - referencia_invalida
+            - nao_encontrado
+            - vinculo_existente
+            - aluno_existente
+            - em_uso
+            - arquivo_grande_demais
+            - tipo_nao_permitido
+            - aluno_nao_encontrado
+            - prova_confirmada
+            - rascunho_em_geracao
+            - prova_sem_questoes
+            - versao_desatualizada
+            - limite_rascunhos
+            - erro_interno
+    # Turma e Disciplina são fechados: nunca trazem prova, nota ou leitura de folha
+    # (premissa "Escopo largo de Turma e Disciplina"; teste de contrato na API).
+    Turma:
+      type: object
+      additionalProperties: false
+      required: [id, nome]
+      properties:
+        id:
+          type: integer
+          format: int64
+        nome:
+          type: string
+          minLength: 1
+          maxLength: 120
+    Disciplina:
+      type: object
+      additionalProperties: false
+      required: [id, nome]
+      properties:
+        id:
+          type: integer
+          format: int64
+        nome:
+          type: string
+          minLength: 1
+          maxLength: 120
+    Aluno:
+      type: object
+      additionalProperties: false
+      required: [id, turma_id, nome, identificador]
+      description: Só o que a correção precisa. Em desenvolvimento e testes, sempre fictício.
+      properties:
+        id:
+          type: integer
+          format: int64
+        turma_id:
+          type: integer
+          format: int64
+        nome:
+          type: string
+          minLength: 1
+          maxLength: 120
+        identificador:
+          type: string
+          minLength: 1
+          maxLength: 32
+          description: Identificador do aluno na turma (ex. número de chamada), único na turma.
+    Professor:
+      type: object
+      additionalProperties: false
+      required: [id, usuario]
+      properties:
+        id:
+          type: integer
+          format: int64
+        usuario:
+          type: string
+    Vinculo:
+      type: object
+      additionalProperties: false
+      required: [id, professor, turma, disciplina]
+      properties:
+        id:
+          type: integer
+          format: int64
+        professor:
+          $ref: '#/components/schemas/Professor'
+        turma:
+          $ref: '#/components/schemas/Turma'
+        disciplina:
+          $ref: '#/components/schemas/Disciplina'
+    # Fechado, como Turma e Disciplina: nunca traz prova, nota ou leitura de folha.
+    MinhaTurma:
+      type: object
+      additionalProperties: false
+      required: [id, nome, disciplinas, alunos]
+      properties:
+        id:
+          type: integer
+          format: int64
+        nome:
+          type: string
+          minLength: 1
+          maxLength: 120
+        disciplinas:
+          type: array
+          description: Disciplinas que o professor leciona nesta turma, por nome (nunca vazia).
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/Disciplina'
+        alunos:
+          type: array
+          description: Alunos da turma, por identificador (pode ser vazia).
+          items:
+            $ref: '#/components/schemas/Aluno'
+    NomeEntrada:
+      type: object
+      additionalProperties: false
+      required: [nome]
+      properties:
+        nome:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Espaços nas pontas são removidos; sem caracteres de controle.
+    AlunoEntrada:
+      type: object
+      additionalProperties: false
+      required: [nome, identificador]
+      properties:
+        nome:
+          type: string
+          minLength: 1
+          maxLength: 120
+        identificador:
+          type: string
+          minLength: 1
+          maxLength: 32
+    InicioProfessor:
+      type: object
+      additionalProperties: false
+      required: [vinculos]
+      properties:
+        vinculos:
+          type: array
+          items:
+            $ref: '#/components/schemas/VinculoDoProfessor'
+    VinculoDoProfessor:
+      type: object
+      additionalProperties: false
+      required: [id, turma, disciplina, total_alunos]
+      properties:
+        id:
+          type: integer
+          format: int64
+        turma:
+          $ref: '#/components/schemas/Turma'
+        disciplina:
+          $ref: '#/components/schemas/Disciplina'
+        total_alunos:
+          type: integer
+          format: int64
+    InicioAdministrador:
+      type: object
+      additionalProperties: false
+      description: Só contagens do cadastro.
+      required: [turmas, disciplinas, alunos, professores, vinculos, professores_sem_vinculo, professores_nao_confirmados, turmas_sem_vinculo]
+      properties:
+        turmas:
+          type: integer
+          format: int64
+        disciplinas:
+          type: integer
+          format: int64
+        alunos:
+          type: integer
+          format: int64
+        professores:
+          type: integer
+          format: int64
+          description: Professores com e-mail confirmado.
+        vinculos:
+          type: integer
+          format: int64
+        professores_sem_vinculo:
+          type: integer
+          format: int64
+          description: Professores confirmados sem nenhum vínculo.
+        professores_nao_confirmados:
+          type: integer
+          format: int64
+        turmas_sem_vinculo:
+          type: integer
+          format: int64
+          description: Turmas sem professor em nenhuma disciplina.
+    # Material, LinkDownload e EntregaAluno são fechados: nunca trazem a chave do objeto
+    # no armazenamento nem quem enviou (teste de contrato na API).
+    Material:
+      type: object
+      additionalProperties: false
+      required: [id, turma_id, disciplina_id, titulo, nome_arquivo, tipo, tamanho, criado_em, entregues, total_alunos]
+      properties:
+        id:
+          type: integer
+          format: int64
+        turma_id:
+          type: integer
+          format: int64
+        disciplina_id:
+          type: integer
+          format: int64
+        titulo:
+          type: string
+          minLength: 1
+          maxLength: 200
+        nome_arquivo:
+          type: string
+          minLength: 1
+          maxLength: 255
+        tipo:
+          type: string
+          description: Tipo MIME detectado pela API.
+          enum:
+            - application/pdf
+            - image/png
+            - image/jpeg
+            - application/vnd.openxmlformats-officedocument.wordprocessingml.document
+            - application/vnd.openxmlformats-officedocument.presentationml.presentation
+            - application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+        tamanho:
+          type: integer
+          format: int64
+          description: Bytes.
+        criado_em:
+          type: string
+          format: date-time
+        entregues:
+          type: integer
+          description: Alunos da turma com a entrega marcada.
+        total_alunos:
+          type: integer
+          description: Alunos da turma hoje.
+    LinkDownload:
+      type: object
+      additionalProperties: false
+      required: [url, expira_em]
+      properties:
+        url:
+          type: string
+          format: uri
+          description: Link assinado do armazenamento. Não guarde; peça outro quando precisar.
+        expira_em:
+          type: string
+          format: date-time
+    EntregaAluno:
+      type: object
+      additionalProperties: false
+      required: [id, nome, identificador, entregue_em]
+      properties:
+        id:
+          type: integer
+          format: int64
+          description: Id do aluno.
+        nome:
+          type: string
+        identificador:
+          type: string
+        entregue_em:
+          type: [string, 'null']
+          format: date-time
+    # Prova, ProvaResumo e Questao são fechados: nunca trazem o token de QR, quem criou,
+    # o job nem as chaves dos materiais (teste de contrato na API). O texto das questões
+    # pode ter vindo da IA: o front o mostra como texto, nunca como HTML.
+    GrupoQuestoes:
+      type: object
+      additionalProperties: false
+      required: [tipo, quantidade, pontos]
+      properties:
+        tipo:
+          type: string
+          enum: [objetiva, discursiva]
+        quantidade:
+          type: integer
+          minimum: 1
+          description: A soma dos grupos vai até `PROVA_MAX_QUESTOES` (padrão 50).
+        alternativas:
+          type: integer
+          minimum: 2
+          description: Só na objetiva (obrigatório), até `PROVA_MAX_ALTERNATIVAS` (padrão 5). Omitido na discursiva.
+        pontos:
+          type: number
+          exclusiveMinimum: 0
+          multipleOf: 0.01
+          description: Pontos de cada questão do grupo, até `PROVA_MAX_PONTOS` (padrão 100).
+    ParametrosProva:
+      type: object
+      additionalProperties: false
+      required: [questoes]
+      properties:
+        questoes:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            $ref: '#/components/schemas/GrupoQuestoes'
+    NovaProva:
+      type: object
+      additionalProperties: false
+      required: [tipo, titulo, materiais, parametros]
+      properties:
+        tipo:
+          type: string
+          enum: [prova, atividade, estudo_dirigido]
+        titulo:
+          type: string
+          minLength: 1
+          maxLength: 200
+        materiais:
+          type: array
+          description: Ids de materiais desta turma + disciplina, sem repetição.
+          minItems: 1
+          maxItems: 10
+          uniqueItems: true
+          items:
+            type: integer
+            format: int64
+            minimum: 1
+        parametros:
+          $ref: '#/components/schemas/ParametrosProva'
+    Questao:
+      type: object
+      additionalProperties: false
+      required: [tipo, enunciado, alternativas, gabarito, criterio, pontos]
+      description: |
+        Objetiva: 2 a `PROVA_MAX_ALTERNATIVAS` alternativas, `gabarito` = índice (a partir de 0)
+        da certa, `criterio` null. Discursiva: `alternativas` vazio, `gabarito` null, `criterio`
+        obrigatório. Na edição, `gabarito` e `criterio` podem ser omitidos quando não se aplicam.
+      properties:
+        tipo:
+          type: string
+          enum: [objetiva, discursiva]
+        enunciado:
+          type: string
+          minLength: 1
+          maxLength: 5000
+        alternativas:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 1000
+        gabarito:
+          type: [integer, 'null']
+          minimum: 0
+        criterio:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 5000
+        pontos:
+          type: number
+          exclusiveMinimum: 0
+          multipleOf: 0.01
+    EdicaoProva:
+      type: object
+      additionalProperties: false
+      required: [titulo, questoes]
+      properties:
+        titulo:
+          type: string
+          minLength: 1
+          maxLength: 200
+        questoes:
+          type: array
+          description: Lista inteira (substitui a anterior); pode ficar vazia no rascunho.
+          items:
+            $ref: '#/components/schemas/Questao'
+    ProvaResumo:
+      type: object
+      additionalProperties: false
+      required: [id, turma_id, disciplina_id, tipo, titulo, status, geracao, copiada_de, total_questoes,
+                 criado_em, atualizado_em, confirmada_em]
+      properties:
+        id:
+          type: integer
+          format: int64
+        turma_id:
+          type: integer
+          format: int64
+        disciplina_id:
+          type: integer
+          format: int64
+        tipo:
+          type: string
+          enum: [prova, atividade, estudo_dirigido]
+        titulo:
+          type: string
+        status:
+          type: string
+          enum: [rascunho, confirmada]
+        geracao:
+          type: string
+          description: |
+            Estado do rascunho de IA: pendente (worker ainda não terminou), concluida
+            (questões sugeridas), falhou (sem questões; escreva à mão) ou sem_ia (cópia).
+          enum: [pendente, concluida, falhou, sem_ia]
+        copiada_de:
+          type: [integer, 'null']
+          format: int64
+        total_questoes:
+          type: integer
+        criado_em:
+          type: string
+          format: date-time
+        atualizado_em:
+          type: string
+          format: date-time
+        confirmada_em:
+          type: [string, 'null']
+          format: date-time
+    Prova:
+      type: object
+      additionalProperties: false
+      required: [id, turma_id, disciplina_id, tipo, titulo, status, geracao, parametros, copiada_de, ia_modelo,
+                 ia_versao_prompt, criado_em, atualizado_em, confirmada_em, questoes]
+      properties:
+        id:
+          type: integer
+          format: int64
+        turma_id:
+          type: integer
+          format: int64
+        disciplina_id:
+          type: integer
+          format: int64
+        tipo:
+          type: string
+          enum: [prova, atividade, estudo_dirigido]
+        titulo:
+          type: string
+        status:
+          type: string
+          enum: [rascunho, confirmada]
+        geracao:
+          type: string
+          enum: [pendente, concluida, falhou, sem_ia]
+        parametros:
+          description: O que foi pedido à IA; null na cópia.
+          oneOf:
+            - $ref: '#/components/schemas/ParametrosProva'
+            - type: 'null'
+        copiada_de:
+          type: [integer, 'null']
+          format: int64
+        ia_modelo:
+          type: [string, 'null']
+          description: Modelo que sugeriu o rascunho (null sem sugestão aceita).
+        ia_versao_prompt:
+          type: [string, 'null']
+        criado_em:
+          type: string
+          format: date-time
+        atualizado_em:
+          type: string
+          format: date-time
+        confirmada_em:
+          type: [string, 'null']
+          format: date-time
+        questoes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Questao'
+    Usuario:
+      type: object
+      required: [id, usuario, email, papel]
+      properties:
+        id:
+          type: integer
+          format: int64
+        usuario:
+          type: string
+        email:
+          type: string
+          format: email
+        papel:
+          type: string
+          enum: [professor, administrador]
+          description: Para escolher a tela inicial (RF07). A permissão é sempre decidida pela API.
+    SessaoUsuario:
+      type: object
+      required: [usuario]
+      properties:
+        usuario:
+          $ref: '#/components/schemas/Usuario'
